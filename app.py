@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 
 import streamlit as st
 from agents import Runner, set_tracing_disabled
@@ -7,9 +8,73 @@ from agent import agent
 from jenkins_tools import Investigation, list_jobs
 
 st.set_page_config(
-    page_title="CoachDevOps AI Agent", page_icon="🤖", layout="wide"
+    page_title="CoachDevOps Jenkins AI Agent", page_icon="🤖", layout="wide"
 )
 set_tracing_disabled(True)
+
+# Display model output without making any additional API calls.
+REPORT_SECTIONS = (
+    "Build summary", "Evidence", "Likely cause", "Recommended fix", "Validation"
+)
+
+def split_report(report):
+    """Recognize plain, bold and Markdown headings; preserve unexpected output."""
+    sections = {}
+    current = None
+    preamble = []
+    in_code = False
+    labels = {name.casefold(): name for name in REPORT_SECTIONS}
+    heading = re.compile(
+        r"^\s*(?:#{1,6}\s+)?(?:\d+[.)]\s+)?(?:\*\*)?"
+        r"(Build summary|Evidence|Likely cause|Recommended fix|Validation)"
+        r"\s*(?:\*\*)?\s*(?::\s*(?:\*\*)?\s*(.*)|\s*)$",
+        re.IGNORECASE,
+    )
+    for line in str(report).splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            in_code = not in_code
+        match = None if in_code else heading.match(line)
+        if match:
+            current = labels[match.group(1).casefold()]
+            sections.setdefault(current, [])
+            if match.group(2):
+                sections[current].append(match.group(2))
+        elif current is None:
+            preamble.append(line)
+        else:
+            sections[current].append(line)
+    cleaned = {name: "\n".join(lines).strip() for name, lines in sections.items()}
+    # If formatting differs or headings are missing, show the original report.
+    if not all(cleaned.get(name) for name in REPORT_SECTIONS):
+        return None, ""
+    return cleaned, "\n".join(preamble).strip()
+
+
+def render_report(report, result):
+    sections, preamble = split_report(report)
+    st.subheader("Troubleshooting report")
+    st.caption("AI-generated recommendations · Verify against Jenkins evidence")
+    if sections is None:
+        with st.container(border=True):
+            st.markdown(str(report))
+        return
+    if preamble:
+        st.markdown(preamble)
+    def card(parent, name, color="blue"):
+        with parent.container(border=True):
+            st.markdown(f"### :{color}[{name}]")
+            st.markdown(sections[name])
+
+    summary, cause = st.columns(2)
+    card(summary, "Build summary")
+    card(cause, "Likely cause", "green" if result == "SUCCESS" else "orange")
+
+    evidence, fix = st.columns(2)
+    card(evidence, "Evidence")
+    card(fix, "Recommended fix")
+
+    card(st, "Validation")
+
 
 st.markdown("""
 <style>
@@ -20,8 +85,8 @@ st.markdown("""
   }
 </style>
 <div style="background:#102b50;color:white;border-radius:12px;padding:20px 24px">
-<h2 style="color:white;margin:0">CoachDevOps AI Agent</h2>
-<p style="margin:5px 0 0;color:#dbeafe">Jenkins troubleshooting · Read-only</p>
+<h2 style="color:white;margin:0">CoachDevOps Jenkins AI Agent</h2>
+<p style="margin:5px 0 0;color:#dbeafe">AI-powered pipeline troubleshooting · Read-only access</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -118,16 +183,27 @@ if "investigation" in st.session_state:
         st.success("Build succeeded.")
     elif result == "RUNNING":
         st.info("Build is running. Findings are preliminary.")
-    with st.container(border=True):
-        st.subheader("Agent activity")
-        for name in context.activity:
-            st.markdown(":green[✓] " + name)
-        if not context.activity:
-            st.write("No successful tool calls.")
+    st.subheader("Agent activity")
+    status_ok = "get_build_status" in context.activity
+    logs_ok = "get_console_logs" in context.activity
+    left, right = st.columns(2)
+    with left.container(border=True):
+        st.caption("1. Get build status")
+        if status_ok:
+            st.markdown("**:green[✓ Retrieved]**")
+        else:
+            st.markdown("**Not retrieved**")
+    with right.container(border=True):
+        st.caption("2. Get console logs")
+        if logs_ok:
+            st.markdown("**:green[✓ Retrieved]**")
+        else:
+            st.markdown("**Not retrieved**")
     if "report" in st.session_state:
-        with st.container(border=True):
-            st.subheader("Troubleshooting report")
-            st.markdown(st.session_state.report)
+        if not (status_ok and logs_ok):
+            st.warning("Evidence is incomplete. Verify the raw Jenkins build before relying on this report.")
+        render_report(st.session_state.report, result)
     if context.logs:
         with st.expander("View retrieved console log tail"):
             st.code(context.logs, language="text")
+
